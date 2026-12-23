@@ -23,8 +23,8 @@ from persistence.sqlite.conversation._store.rules import ABSORBED_ROW_IDS, DB_RO
 class _CoverageTail:
     """Proved repair provenance carried from ``_proved_coverage`` into ``_tail_originals``."""
 
-    merged_away: frozenset[int] = frozenset()
-    groups: tuple[tuple[tuple[Any, ...], tuple[int, ...]], ...] = ()
+    merged_away: frozenset[int]
+    groups: tuple[tuple[Optional[str], tuple[Any, ...], tuple[int, ...]], ...]
 
 
 def _merged_width(value: Any) -> int:
@@ -423,14 +423,6 @@ def _same_content_or_timestamp_stripped(row, message, content: Any) -> bool:
     return stripped != content and _same_payload(row, {**message, "content": stripped})
 
 
-def _same_timestamp_stripped_payload(row, message):
-    content = message.get("content")
-    if not isinstance(content, str):
-        return False
-    stripped, _ = strip_leading_message_timestamps(content)
-    return stripped != content and _same_payload(row, {**message, "content": stripped})
-
-
 def _matching_active_ids(
     holder: StoreHolder, conn, session_id: str, message: dict[str, Any], watermark: Optional[int] = None,
 ) -> list[int]:
@@ -488,7 +480,7 @@ def _held_row_matches(
                 return [row_id]
             if snapshot is not None:
                 return [row_id] if snapshot == transcript_row_snapshot(live[0]) else []
-            return [row_id] if _same_timestamp_stripped_payload(live[0], message) else []
+            return [row_id] if _same_content_or_timestamp_stripped(live[0], message, message.get("content")) else []
         if not live and any(not row["active"] for row in named):
             if (persisted or snapshot is not None) and any(not row["active"] and row["compacted"] for row in named):
                 from persistence.sqlite._state.errors import HeldRowRewrittenError
@@ -601,24 +593,34 @@ def _proved_coverage(
     holder: StoreHolder, conn, session_id: str, covered_ids: Optional[list[int]],
     unresolved_held: Optional[list[dict[str, Any]]], watermark: Optional[int] = None,
 ) -> Optional[tuple[list[int], _CoverageTail]]:
-    """``(ids safe to archive as summarized, ids merged into another held dict)``, or None when
+    """``(ids safe to archive as summarized, _CoverageTail(merged_away, groups))``, or None when
     a durable held row cannot be named.
 
-    An unresolved dict that still carries the persist marker was loaded from the DB.
-    Failing to name it means the watermark path, which archives the rows the compressor
-    saw, including ones whose ids were stripped. A marker-less miss is an unpersisted
-    turn: it names nothing, and it is not a reason to abandon the ids we do have.
-    Several active rows with the same content are ambiguous, so that also abandons,
-    and so does a merged dict whose run cannot be named.
-    The second set holds only merges the caller could not count: a dict that lists its
-    own ``_absorbed_row_ids`` is already counted in ``tail_count``.
+    ``merged_away`` holds rows retired behind another held dict; ``groups`` maps proved folded or
+    retired survivors to their original row ids so ``_tail_originals`` resolves them by provenance.
     """
     if covered_ids is None:
         return None
 
     proved = [int(row_id) for row_id in covered_ids if isinstance(row_id, int) and row_id > 0]
     merged_away: set[int] = set()
-    groups: list[tuple[tuple[Any, ...], tuple[int, ...]]] = []
+    groups: list[tuple[Optional[str], tuple[Any, ...], tuple[int, ...]]] = []
+    retired_cache: dict[tuple[Any, ...], list[int]] = {}
+
+    def _retired_ids(record: dict[str, Any]) -> list[int]:
+        cache_key = (
+            message_uid_or_none(record),
+            record.get(DB_ROW_SNAPSHOT),
+            record.get("timestamp"),
+            _row_identity(record.get("role", "unknown"), record.get("content"),
+                          record.get("tool_call_id"), _parse_tool_calls(record.get("tool_calls"))),
+        )
+        cached = retired_cache.get(cache_key)
+        if cached is None:
+            cached = _matching_retired_ids(holder, conn, session_id, record, watermark)
+            retired_cache[cache_key] = cached
+        return cached
+
     # Dicts that carry a uid name their rows first, so a pre-uid dict of the same text sees only what is left.
     for message in sorted(unresolved_held or (), key=lambda m: not (isinstance(m, dict) and message_uid_or_none(m))):
         if not isinstance(message, dict):
@@ -626,7 +628,7 @@ def _proved_coverage(
         if message.get(RETIRED_ROW):
             # A row the repair dropped behind another held dict: that dict stands for it in the tail.
             # The dict's own row, recorded before a fold rewrote its text, is its own tail slot.
-            matches = _matching_retired_ids(holder, conn, session_id, message, watermark)
+            matches = _retired_ids(message)
             if len(matches) != 1:
                 return None
             proved.extend(matches)
@@ -635,17 +637,21 @@ def _proved_coverage(
             continue
         retired_records = [row for row in message.get(RETIRED_DURABLE_ROWS) or () if isinstance(row, dict)]
         retired_group: list[int] = []
+        group_ok = True
         for record in retired_records:
-            rec_matches = _matching_retired_ids(holder, conn, session_id, record, watermark)
+            rec_matches = _retired_ids(record)
             if len(rec_matches) != 1:
-                return None
+                group_ok = False
+                break
             retired_group.extend(rec_matches)
+        msg_uid = message_uid_or_none(message)
         # A folded assistant's own row is named by its OWN_ROW record above. Its combined text never
         # existed in storage, so matching it by content could only claim another surface's row.
         if any(row.get(OWN_ROW) for row in retired_records):
-            if retired_group:
+            if group_ok and retired_group:
+                group_tuple = tuple(dict.fromkeys(retired_group))
                 for key in _tail_keys(message):
-                    groups.append((key, tuple(dict.fromkeys(retired_group))))
+                    groups.append((msg_uid, key, group_tuple))
             continue
         # The stamp is provenance and text is not: a surface may have re-rendered the dict since the
         # repair (gateway timestamps), and a later row can equal the merged text. So the run is
@@ -660,9 +666,10 @@ def _proved_coverage(
         matched = matches or run
         proved.extend(matched)
         merged_away.update(set(run[1:]) - set(message.get(ABSORBED_ROW_IDS) or ()))
-        if retired_group and matched:
+        if group_ok and retired_group and matched:
+            group_tuple = tuple(dict.fromkeys([*matched, *retired_group]))
             for key in _tail_keys(message):
-                groups.append((key, tuple(dict.fromkeys([*matched, *retired_group]))))
+                groups.append((msg_uid, key, group_tuple))
     return list(dict.fromkeys(proved)), _CoverageTail(frozenset(merged_away), tuple(groups))
 
 
@@ -715,11 +722,11 @@ def _retire_inserted_switches(conn, session_id: str, newest_before: int) -> int:
 
 def _named_row_plan(
     holder: StoreHolder, conn, session_id: str, compacted_messages: list[dict[str, Any]], unseen: list[int],
-    covered_active: list[int], carried_ids: list[int], tail_count: int, merged_away: set[int],
+    covered_active: list[int], carried_ids: list[int], tail_count: int, provenance: _CoverageTail,
 ) -> tuple[list[int], list[int], bool]:
     """Return the unseen rows to clone, the original rows superseded by those copies or the retained tail, and
     whether an unseen model switch supersedes the carried one."""
-    # An unseen row the compacted set already carries is superseded by that copy, not cloned (#137197).
+    # An unseen row the compacted set already carries is superseded by that copy, not cloned.
     carried_unseen, weak_claims = _carried_tail_ids(holder, conn, unseen, compacted_messages)
     clone_ids = [row_id for row_id in unseen if row_id not in carried_unseen]
     # A model switch is a singleton, not another user turn: each switch deactivates the markers before it
@@ -734,7 +741,7 @@ def _named_row_plan(
     rewind_ids = list(carried_ids)
     if any(index not in carrying for index in tail):
         rewind_ids += _tail_originals(conn, covered_active, [
-            compacted_messages[index] for index in tail if index not in carrying], merged_away)
+            compacted_messages[index] for index in tail if index not in carrying], provenance)
     # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
     rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))
@@ -793,35 +800,30 @@ def _covered_merged_run(ordered_rows, merged_away: Collection[int], taken: list[
     return runs[0] if len(runs) == 1 else []
 
 
-def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]], tail_provenance: Any) -> list[int]:
-    """The summarized rows the carried *tail* dicts are copies of, by each dict's own identity.
+def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]], provenance: _CoverageTail) -> list[int]:
+    """The summarized rows the carried *tail* dicts are copies of, strictly by each dict's own identity.
 
-    A dict names its row by ``_row_id`` (when that row still holds its payload, a snapshot-proved
-    re-render, a gateway-timestamp re-render, or its pre-merge content) and the rows it lists in
-    ``_absorbed_row_ids``, else (a folded/retired survivor proved in ``_proved_coverage``) its proved
-    group of original rows, else (an id-less ``MERGED_DURABLE_ROWS >= 2`` dict) its unique adjacent
-    user run in *covered_active*, else by its uid (same rule), else (a pre-uid dict) by the one row
-    its snapshot names or the row holding its payload at its stored clock tick. A dict naming no row
-    at all (a plugin engine's bare copy) then takes the newest covered row still holding its payload
-    that no named dict took. A dict that names no covered row (unpersisted, or its row changed after
-    the load and stays live) rewinds nothing.
+    Resolution order: ``_row_id`` (checked via ``_holds_version``) + ``_absorbed_row_ids``; a folded or
+    retired survivor (marked with ``UNNAMED_DURABLE_ROWS``) via its proved group in *provenance* (matching
+    by uid first, else unique payload); an id-less ``MERGED_DURABLE_ROWS >= 2`` dict via its unique adjacent
+    user run; uid / load snapshot / clock tick; finally a bare copy takes the newest remaining covered row
+    holding its payload. Unmatched dicts rewind nothing.
     """
-    provenance = tail_provenance if isinstance(tail_provenance, _CoverageTail) else _CoverageTail(frozenset(tail_provenance or ()))
     merged_away = provenance.merged_away
-    group_map: dict[tuple[Any, ...], list[tuple[int, ...]]] = {}
-    for key, group_ids in provenance.groups:
-        group_map.setdefault(key, []).append(group_ids)
+    groups_by_uid: dict[str, list[tuple[int, ...]]] = {}
+    groups_by_key: dict[tuple[Any, ...], list[tuple[int, ...]]] = {}
+    for g_uid, key, group_ids in provenance.groups:
+        if g_uid:
+            groups_by_uid.setdefault(g_uid, [])
+            if group_ids not in groups_by_uid[g_uid]:
+                groups_by_uid[g_uid].append(group_ids)
+        groups_by_key.setdefault(key, [])
+        if group_ids not in groups_by_key[key]:
+            groups_by_key[key].append(group_ids)
 
     def _ids(message: dict[str, Any]) -> list[int]:
         return [i for i in (message.get("_row_id"), *(message.get(ABSORBED_ROW_IDS) or ()))
                 if isinstance(i, int) and not isinstance(i, bool) and i > 0]
-
-    def _matched_group(message: dict[str, Any]) -> list[int]:
-        for key in _tail_keys(message):
-            candidates = group_map.get(key)
-            if candidates and len(candidates) == 1:
-                return [i for i in candidates[0] if i in rows and i not in taken]
-        return []
 
     rows: dict[int, Any] = {}
     for chunk in _id_chunks(covered_active):
@@ -830,12 +832,26 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
     ordered_rows = [(rid, rows[rid]) for rid in covered_active if rid in rows]
     taken: list[int] = []
 
+    def _matched_group(message: dict[str, Any]) -> list[int]:
+        msg_uid = message_uid_or_none(message)
+        if msg_uid and msg_uid in groups_by_uid:
+            cands = groups_by_uid[msg_uid]
+            if len(cands) == 1:
+                return [i for i in cands[0] if i in rows and i not in taken]
+        if msg_uid and not message.get(UNNAMED_DURABLE_ROWS):
+            return []
+        for key in _tail_keys(message):
+            cands = groups_by_key.get(key)
+            if cands and len(cands) == 1:
+                return [i for i in cands[0] if i in rows and i not in taken]
+        return []
+
     def _names_a_row(m: dict[str, Any]) -> bool:
         return bool(_ids(m) or message_uid_or_none(m) or m.get(DB_ROW_SNAPSHOT) or m.get("timestamp") is not None
                     or _merged_width(m.get(MERGED_DURABLE_ROWS))
-                    or any(k in group_map for k in _tail_keys(m)))
+                    or m.get(UNNAMED_DURABLE_ROWS))
 
-    # Dicts that name a row (id, proved folded group, merged user run, uid, load snapshot, or clock tick) take theirs
+    # Dicts that name a row (id, folded survivor, merged user run, uid, load snapshot, or clock tick) take theirs
     # first; a dict naming nothing (a plugin engine's bare copy) then takes the newest covered row holding its payload.
     held = [m for m in reversed(tail) if isinstance(m, dict)]
     for message in sorted(held, key=lambda m: not _names_a_row(m)):
@@ -844,8 +860,8 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
             taken += [i for i in ids if i in rows and i not in taken
                       and (i != row_id or _holds_version(rows[i], message))]
             continue
-        if group_ids := _matched_group(message):
-            taken.extend(group_ids)
+        if message.get(UNNAMED_DURABLE_ROWS):
+            taken.extend(_matched_group(message))
             continue
         if _merged_width(message.get(MERGED_DURABLE_ROWS)):
             taken.extend(_covered_merged_run(ordered_rows, merged_away, taken, message))
@@ -864,4 +880,6 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
                      and _holds_version(row, message)]
         if named and (uid is None or len(named) == 1):
             taken.append(max(named))
+        elif uid is None and (group_ids := _matched_group(message)):
+            taken.extend(group_ids)
     return taken

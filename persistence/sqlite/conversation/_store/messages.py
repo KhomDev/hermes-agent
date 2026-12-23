@@ -778,7 +778,7 @@ def _clone_message_rows(holder: StoreHolder, conn, tail_ids: list[int], *, sessi
 def _archive_named_rows(
     holder: StoreHolder, conn, session_id: str, compacted_messages: list[dict[str, Any]], covered: list[int], *,
     tail_count: int, carried_messages: Optional[list[dict[str, Any]]], patched_model_config: Any,
-    patch: bool, merged_away: Any, originals: dict, legacy: tuple, replacements: dict[int, int],
+    patch: bool, provenance: Any, originals: dict, legacy: tuple, replacements: dict[int, int],
 ) -> int:
     """Archive *covered* as summarized and clone every other active row after the new set.
 
@@ -796,7 +796,7 @@ def _archive_named_rows(
     unseen = [row_id for row_id in active_ids if row_id not in covered_set]
     covered_active = [row_id for row_id in active_ids if row_id in covered_set]
     clone_ids, rewind_ids, pivot_superseded = _named_row_plan(
-        holder, conn, session_id, compacted_messages, unseen, covered_active, carried_ids, tail_count, merged_away)
+        holder, conn, session_id, compacted_messages, unseen, covered_active, carried_ids, tail_count, provenance)
     last_summarised_ts = _max_active_timestamp(conn, session_id, rewind_ids)
     _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
     if rewind_ids:
@@ -919,7 +919,7 @@ def _archive_and_compact_on_conn(
         return _archive_named_rows(holder,
             conn, session_id, compacted_messages, proved[0], tail_count=tail_count,
             carried_messages=carried_messages, patched_model_config=patched_model_config, patch=patch,
-            merged_away=proved[1], originals=originals, legacy=legacy, replacements=replacements)
+            provenance=proved[1], originals=originals, legacy=legacy, replacements=replacements)
     tail_ids: list[int] = [] if watermark is None else [int(row["id"]) for row in conn.execute(
         "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id",
         (session_id, int(watermark))).fetchall()]

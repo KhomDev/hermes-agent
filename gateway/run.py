@@ -1148,7 +1148,7 @@ def _build_replay_entry(
     if msg.get("_db_persisted"):
         entry["_db_persisted"] = True
     # The load's row version, as the current-turn dict keeps it: a timestamp render changes the text, and
-    # only this digest lets compaction tell that re-render (archive the row) from an edit after the load (keep it).
+    # this digest lets compaction tell a re-render (archive the row) from an edit after the load (keep it).
     if isinstance(msg.get("_db_row_snapshot"), str):
         entry["_db_row_snapshot"] = msg["_db_row_snapshot"]
     # A merged user dict lost that stamp; this one is what ties it to its durable rows at compaction.

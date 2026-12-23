@@ -4,7 +4,7 @@ A gateway reload carries no ``_row_id``. When the held text occurs more than onc
 said it twice, or another surface appended an equal exchange after the load), the text alone cannot
 say which row a dict is. Falling back to the lease watermark then archives the rows another surface
 wrote after the load. The dict's ``message_uid`` may pick among the rows whose text equals it, never
-a row whose stored text or role differs: such a dict is stale and keeps the watermark.
+a row whose stored text or role differs: such a dict is stale and names no row while the proof holds.
 """
 
 from collections import Counter

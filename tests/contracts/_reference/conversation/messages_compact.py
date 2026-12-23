@@ -184,18 +184,32 @@ def _merged_run(active: Sequence[_StoredRow], held: HeldMessage, floor: Optional
     return runs[0] if runs else []
 
 
+_Provenance = tuple[frozenset[int], tuple[tuple[Optional[str], tuple[Any, ...], tuple[int, ...]], ...]]
+
+
 def _proved_ids(rows: Sequence[_StoredRow], coverage: Optional[HeldCoverage], floor: Optional[int],
-               session_id: SessionId) -> Optional[tuple[list[int], tuple[frozenset[int], tuple[tuple[tuple[Any, ...], tuple[int, ...]], ...]]]]:
-    """``(ids a coverage proof archives as summarized, (ids merged away, proved folded survivor groups))`` (``SessionCoverageMixin._proved_coverage``) over the transcript's *rows*, or None to fall back to the watermark."""
+               session_id: SessionId) -> Optional[tuple[list[int], _Provenance]]:
+    """``(ids a coverage proof archives as summarized, (ids merged away, proved folded survivor groups))`` (``_proved_coverage``) over *rows*, or None to fall back to the watermark when a durable held message cannot be uniquely named."""
     if coverage is None:
         return None
     active = [row for row in rows if row.visibility is RowVisibility.ACTIVE]
     proved = [int(i) for i in coverage.covered_ids]
     merged_away: set[int] = set()
-    groups: list[tuple[tuple[Any, ...], tuple[int, ...]]] = []
+    groups: list[tuple[Optional[str], tuple[Any, ...], tuple[int, ...]]] = []
+    retired_cache: dict[tuple[Any, ...], list[int]] = {}
+
+    def retired_ids(rec: HeldMessage) -> list[int]:
+        ck = (rec.message_uid, rec.db_row_snapshot, rec.timestamp,
+              row_identity(rec.role, rec.content, rec.tool_call_id, rec.tool_calls))
+        cached = retired_cache.get(ck)
+        if cached is None:
+            cached = _retired_matches(active, rec, floor)
+            retired_cache[ck] = cached
+        return cached
+
     for held in sorted(coverage.unresolved, key=lambda h: not h.message_uid):
         if held.retired_row:
-            matches = _retired_matches(active, held, floor)
+            matches = retired_ids(held)
             if len(matches) != 1:
                 return None
             proved.extend(matches)
@@ -203,15 +217,18 @@ def _proved_ids(rows: Sequence[_StoredRow], coverage: Optional[HeldCoverage], fl
                 merged_away.update(matches)
             continue
         retired_group: list[int] = []
+        group_ok = True
         for record in held.retired_durable_rows:
-            rec_matches = _retired_matches(active, record, floor)
+            rec_matches = retired_ids(record)
             if len(rec_matches) != 1:
-                return None
+                group_ok = False
+                break
             retired_group.extend(rec_matches)
         if any(row.own_row for row in held.retired_durable_rows):
-            if retired_group:
+            if group_ok and retired_group:
+                group_tuple = tuple(dict.fromkeys(retired_group))
                 for key in _tail_keys(held.role, held.content, held.tool_call_id, held.tool_calls):
-                    groups.append((key, tuple(dict.fromkeys(retired_group))))
+                    groups.append((held.message_uid or None, key, group_tuple))
             continue
         run = _merged_run(active, held, floor)
         if held.merged_durable_rows and not run:
@@ -222,9 +239,10 @@ def _proved_ids(rows: Sequence[_StoredRow], coverage: Optional[HeldCoverage], fl
         matched = matches or run or []
         proved.extend(matched)
         merged_away.update(set((run or [])[1:]) - {int(i) for i in held.absorbed_row_ids})
-        if retired_group and matched:
+        if group_ok and retired_group and matched:
+            group_tuple = tuple(dict.fromkeys([*matched, *retired_group]))
             for key in _tail_keys(held.role, held.content, held.tool_call_id, held.tool_calls):
-                groups.append((key, tuple(dict.fromkeys([*matched, *retired_group]))))
+                groups.append((held.message_uid or None, key, group_tuple))
     return list(dict.fromkeys(proved)), (frozenset(merged_away), tuple(groups))
 
 
@@ -243,45 +261,59 @@ def _covered_merged_run(ordered_rows: Sequence[_StoredRow], merged_away: frozens
 
 
 def _tail_originals(rows: Sequence[_StoredRow], covered_active: list[int], tail: Sequence[NewMessage],
-                    provenance: tuple[frozenset[int], tuple[tuple[tuple[Any, ...], tuple[int, ...]], ...]]) -> list[int]:
-    """The covered rows the carried ``tail`` messages are copies of, by each one's own identity (``_tail_originals``): a ``repair_target`` whose row still holds its identity (or snapshot-proved re-render, gateway-timestamp re-render, or raw/timestamp-stripped ``pre_merge_content``) and its ``absorbed_row_ids``, else a proved folded/retired survivor group, else an id-less ``merged_durable_rows >= 2`` message's unique adjacent user run in ``covered_active``, else its uid (same rule), else (a pre-uid message) its ``db_row_snapshot`` or clock tick, else (bare engine copy) the newest covered row holding its identity. A message naming no covered row rewinds nothing."""
+                    provenance: _Provenance) -> list[int]:
+    """The covered rows the carried ``tail`` messages are copies of, strictly by each one's own identity (``_tail_originals``)."""
     merged_away, groups = provenance
-    group_map: dict[tuple[Any, ...], list[tuple[int, ...]]] = {}
-    for key, group_ids in groups:
-        group_map.setdefault(key, []).append(group_ids)
+    groups_by_uid: dict[str, list[tuple[int, ...]]] = {}
+    groups_by_key: dict[tuple[Any, ...], list[tuple[int, ...]]] = {}
+    for g_uid, key, group_ids in groups:
+        if g_uid:
+            groups_by_uid.setdefault(g_uid, [])
+            if group_ids not in groups_by_uid[g_uid]:
+                groups_by_uid[g_uid].append(group_ids)
+        groups_by_key.setdefault(key, [])
+        if group_ids not in groups_by_key[key]:
+            groups_by_key[key].append(group_ids)
 
     def ids(m: NewMessage) -> list[int]:
         return [int(i) for i in (m.repair_target, *m.absorbed_row_ids) if i is not None and int(i) > 0]
 
-    def holds(row: _StoredRow, m: NewMessage, identity) -> bool:
-        if _stored_identity(row) == identity or (m.db_row_snapshot is not None and m.db_row_snapshot == _row_snapshot(row.message)):
+    def holds(row: _StoredRow, m: NewMessage, keys: tuple[tuple[Any, ...], ...]) -> bool:
+        if m.db_row_snapshot is not None and m.db_row_snapshot == _row_snapshot(row.message):
             return True
-        return _stored_identity(row) in _tail_keys(m.role, m.content, m.tool_call_id, m.tool_calls, m.pre_merge_content)
-
-    def matched_group(m: NewMessage) -> list[int]:
-        for key in _tail_keys(m.role, m.content, m.tool_call_id, m.tool_calls, m.pre_merge_content):
-            candidates = group_map.get(key)
-            if candidates and len(candidates) == 1:
-                return [i for i in candidates[0] if i in by_id and i not in taken]
-        return []
+        return _stored_identity(row) in keys
 
     covered = set(covered_active)
     by_id = {row.id: row for row in rows if row.id in covered}
     ordered_rows = [by_id[rid] for rid in covered_active if rid in by_id]
     taken: list[int] = []
-    # Named messages (ids, proved folded group, merged user run, uid, load snapshot, or clock tick) take theirs first; a bare one then takes the newest covered row holding it.
+
+    def matched_group(m: NewMessage, keys: tuple[tuple[Any, ...], ...]) -> list[int]:
+        if m.message_uid and m.message_uid in groups_by_uid:
+            cands = groups_by_uid[m.message_uid]
+            if len(cands) == 1:
+                return [i for i in cands[0] if i in by_id and i not in taken]
+        if m.message_uid and not m.unnamed_durable_rows:
+            return []
+        for key in keys:
+            cands = groups_by_key.get(key)
+            if cands and len(cands) == 1:
+                return [i for i in cands[0] if i in by_id and i not in taken]
+        return []
+
+    # Named messages (ids, folded survivor, merged user run, uid, load snapshot, or clock tick) take theirs first; a bare one then takes the newest covered row holding it.
     newest_first = list(tail)[::-1]
     for m in sorted(newest_first, key=lambda m: not (ids(m) or m.message_uid or m.db_row_snapshot or m.timestamp is not None
-                    or m.merged_durable_rows >= 2
-                    or any(k in group_map for k in _tail_keys(m.role, m.content, m.tool_call_id, m.tool_calls, m.pre_merge_content)))):
-        identity = row_identity(m.role, m.content, m.tool_call_id, m.tool_calls)
+                    or m.merged_durable_rows >= 2 or m.unnamed_durable_rows)):
+        keys = _tail_keys(m.role, m.content, m.tool_call_id, m.tool_calls, m.pre_merge_content)
+        identity = keys[0]
         if named_ids := ids(m):
             target = None if m.repair_target is None else int(m.repair_target)
             taken += [i for i in named_ids if i in by_id and i not in taken
-                      and (i != target or holds(by_id[i], m, identity))]
+                      and (i != target or holds(by_id[i], m, keys))]
             continue
-        if group_ids := matched_group(m):
-            taken.extend(group_ids)
+        if m.unnamed_durable_rows:
+            taken.extend(matched_group(m, keys))
             continue
         if m.merged_durable_rows >= 2:
             taken.extend(_covered_merged_run(ordered_rows, merged_away, taken, m))
@@ -296,9 +328,11 @@ def _tail_originals(rows: Sequence[_StoredRow], covered_active: list[int], tail:
                      and _stored_identity(row) == identity]
         else:
             named = [i for i, row in by_id.items() if i not in taken and (uid is None or row.message.message_uid == uid)
-                     and holds(row, m, identity)]
+                     and holds(row, m, keys)]
         if named and (uid is None or len(named) == 1):
             taken.append(max(named))
+        elif uid is None and (group_ids := matched_group(m, keys)):
+            taken.extend(group_ids)
     return taken
 
 
@@ -484,9 +518,9 @@ def _newer_live_switch(active: Sequence[_StoredRow], replacement: Sequence[NewMe
 
 
 def _superseded(active: Sequence[_StoredRow], replacement: Sequence[NewMessage], replacement_tail: int, carried: list[int],
-                proved: Optional[tuple[list[int], tuple[frozenset[int], tuple[tuple[tuple[Any, ...], tuple[int, ...]], ...]]]],
+                proved: Optional[tuple[list[int], _Provenance]],
                 watermark: Optional[Watermark]) -> tuple[set[int], list[_StoredRow]]:
-    """The rows a compaction rewinds as superseded copies, and the rows it clones after the replacement (``_archive_named_rows`` with a holding proof, else the watermark split of ``_archive_and_compact_on_conn``). A tail row the replacement already carries is not cloned: it is rewound, or archived when its claim is weak, and the positional rewind of the carried tail's originals shrinks by the carried slots."""
+    """The rows a compaction rewinds as superseded copies, and the rows it clones after the replacement (``_archive_named_rows`` with a holding proof, else the watermark split of ``_archive_and_compact_on_conn``). With a holding proof, carried tail originals are resolved by identity in ``_tail_originals``; on the watermark path, the positional rewind shrinks by carried tail slots and any yielding model switch."""
     floor = None if watermark is None else int(watermark.last_active or 0)
     if proved is not None:
         covered = set(proved[0]) | set(carried)
