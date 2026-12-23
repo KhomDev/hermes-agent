@@ -199,8 +199,9 @@ def _proved_ids(rows: Sequence[_StoredRow], coverage: Optional[HeldCoverage], fl
     retired_cache: dict[tuple[Any, ...], list[int]] = {}
 
     def retired_ids(rec: HeldMessage) -> list[int]:
-        ck = (rec.message_uid, rec.db_row_snapshot, rec.timestamp,
-              row_identity(rec.role, rec.content, rec.tool_call_id, rec.tool_calls))
+        # Key on every field _retired_matches compares (including ordered tool_call_ids).
+        ck = (rec.role, row_identity(rec.role, rec.content or None, rec.tool_call_id or None, None),
+              tuple(rec.tool_call_ids or ()))
         cached = retired_cache.get(ck)
         if cached is None:
             cached = _retired_matches(active, rec, floor)

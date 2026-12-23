@@ -608,12 +608,12 @@ def _proved_coverage(
     retired_cache: dict[tuple[Any, ...], list[int]] = {}
 
     def _retired_ids(record: dict[str, Any]) -> list[int]:
+        # Key on every field _matching_retired_ids compares (including ordered tool_call_ids).
         cache_key = (
-            message_uid_or_none(record),
-            record.get(DB_ROW_SNAPSHOT),
-            record.get("timestamp"),
-            _row_identity(record.get("role", "unknown"), record.get("content"),
-                          record.get("tool_call_id"), _parse_tool_calls(record.get("tool_calls"))),
+            str(record.get("role") or ""),
+            _encode_content(record.get("content") or None),
+            record.get("tool_call_id") or None,
+            tuple(record.get("tool_call_ids") or ()),
         )
         cached = retired_cache.get(cache_key)
         if cached is None:
@@ -807,7 +807,8 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
     retired survivor (marked with ``UNNAMED_DURABLE_ROWS``) via its proved group in *provenance* (matching
     by uid first, else unique payload); an id-less ``MERGED_DURABLE_ROWS >= 2`` dict via its unique adjacent
     user run; uid / load snapshot / clock tick; finally a bare copy takes the newest remaining covered row
-    holding its payload. Unmatched dicts rewind nothing.
+    holding its payload, or (when uid-less and still unmatched) a uniquely matching proved group. Unmatched
+    dicts rewind nothing.
     """
     merged_away = provenance.merged_away
     groups_by_uid: dict[str, list[tuple[int, ...]]] = {}

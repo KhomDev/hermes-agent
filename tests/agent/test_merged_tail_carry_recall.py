@@ -286,10 +286,40 @@ def test_equal_text_standalone_assistant_does_not_steal_folded_group_originals(b
         assert a3_orig.visibility.value == "rewound"
 
 
+@pytest.mark.parametrize("backend_name", sorted(_BACKEND_FACTORIES))
+def test_folded_empty_tool_call_assistants_with_distinct_call_ids_both_archived(backend_name):
+    """Two consecutive empty-content assistant tool-call rows with distinct tool_call_ids folded by
+    alternation repair must both enter proved coverage and be archived (never cloned back)."""
+    with _BACKEND_FACTORIES[backend_name]() as backend:
+        store = backend.open(_SCOPES[0])
+        repo = store.messages
+        store.sessions.create(NewSession(session_id="ftc", source="cli"))
+        repo.append("ftc", NewMessage(role="user", content="start"))
+        repo.append("ftc", NewMessage(role="assistant", content="",
+                                      tool_calls=({"id": "call_a", "type": "function",
+                                                   "function": {"name": "t", "arguments": "{}"}},)))
+        repo.append("ftc", NewMessage(role="assistant", content="",
+                                      tool_calls=({"id": "call_b", "type": "function",
+                                                   "function": {"name": "t", "arguments": "{}"}},)))
+        repo.append("ftc", NewMessage(role="user", content="follow up"))
+        repo.append("ftc", NewMessage(role="assistant", content="done"))
+        held = [m.as_openai_message() for m in repo.read_conversation("ftc", ConversationRequest(repair_alternation=True))]
+        mark = int(repo.active_watermark("ftc").last_active)
+        covered, unresolved = coverage_for_commit(None, "ftc", held, persistence=store)
+        commit_compaction(None, store, "ftc", [{"role": "user", "content": "[CONTEXT COMPACTION] summary"}],
+                          watermark=mark, tail_count=0, covered_ids=covered, unresolved_held=unresolved)
+        rows = list(repo.read_transcript("ftc", TranscriptRead(view=TranscriptView.ALL)))
+        active = [r for r in rows if r.visibility.value == "active"]
+        assert [r.content for r in active] == ["[CONTEXT COMPACTION] summary"]
+        archived_calls = [r for r in rows if r.role == "assistant" and r.tool_calls]
+        assert len(archived_calls) == 2
+        assert all(r.visibility.value == "compaction_archived" for r in archived_calls)
+
+
 def test_tail_carry_identity_parity_and_invariants_property():
     """Adversarial Hypothesis oracle: random transcripts with repeated texts, merged user pairs,
-    folded assistant pairs, and varied carried tails produce identical row visibilities on SQLite
-    and in-memory reference, and never rewind a row outside the carried tail."""
+    folded assistant pairs, and varied carried tail counts produce identical row visibilities on
+    SQLite and in-memory reference, and keep an unmerged earliest seed turn archived."""
     from hypothesis import given, settings, strategies as st
 
     turn_st = st.tuples(
@@ -298,9 +328,8 @@ def test_tail_carry_identity_parity_and_invariants_property():
     )
 
     @settings(max_examples=35, deadline=None)
-    @given(turns=st.lists(turn_st, min_size=3, max_size=8), tail_frac=st.integers(min_value=1, max_value=3))
-    def _check(turns, tail_frac):
-        # Ensure at least one user turn so alternation repair produces a non-empty held view.
+    @given(turns=st.lists(turn_st, min_size=3, max_size=8), tail_count=st.integers(min_value=1, max_value=3))
+    def _check(turns, tail_count):
         seq = [("user", "seed"), *turns]
         outcomes = {}
         for name in sorted(_BACKEND_FACTORIES):
@@ -312,8 +341,9 @@ def test_tail_carry_identity_parity_and_invariants_property():
                     repo.append("hyp", NewMessage(role=role, content=text))
                 held = [m.as_openai_message() for m in repo.read_conversation("hyp", ConversationRequest(repair_alternation=True))]
                 if len(held) < 2:
+                    outcomes[name] = None
                     continue
-                k = min(tail_frac, len(held) - 1)
+                k = min(tail_count, len(held) - 1)
                 mark = int(repo.active_watermark("hyp").last_active)
                 covered, unresolved = coverage_for_commit(None, "hyp", held, persistence=store)
                 tail = [dict(m) for m in held[-k:]]
@@ -323,10 +353,8 @@ def test_tail_carry_identity_parity_and_invariants_property():
                 rows = list(repo.read_transcript("hyp", TranscriptRead(view=TranscriptView.ALL)))
                 orig_rows = rows[:len(seq)]
                 outcomes[name] = [r.visibility.value for r in orig_rows]
-                # The earliest seed turn is never in the carried tail (k <= len(held) - 1) and must stay archived.
                 if held[0].get("content") == "seed":
                     assert orig_rows[0].visibility.value == "compaction_archived"
-        if len(outcomes) == 2:
-            assert outcomes["sqlite"] == outcomes["in_memory"]
+        assert outcomes["sqlite"] == outcomes["in_memory"]
 
     _check()
